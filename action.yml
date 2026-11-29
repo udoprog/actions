@@ -4,10 +4,10 @@ author: 'udoprog'
 
 inputs:
   version:
-    description: 'Version (release tag) of trug to install, or `latest`.'
+    description: 'Version of trug to install: a release tag such as `trug-0.1.5`, a bare version such as `0.1.5`, or `latest`.'
     default: 'latest'
   token:
-    description: 'GitHub token used to look up the latest release.'
+    description: 'GitHub token used to look up releases.'
     default: ${{ github.token }}
 
 runs:
