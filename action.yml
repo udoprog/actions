@@ -4,10 +4,10 @@ author: 'udoprog'
 
 inputs:
   version:
-    description: 'Version (release tag) of kick to install, or `latest`.'
+    description: 'Version of kick to install: a release tag such as `kick-0.1.14`, a bare version such as `0.1.14`, or `latest`.'
     default: 'latest'
   token:
-    description: 'GitHub token used to look up the latest release.'
+    description: 'GitHub token used to look up releases.'
     default: ${{ github.token }}
 
 runs:

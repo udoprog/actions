@@ -38,40 +38,154 @@ function detect(): Detect {
     throw new Error(`Unsupported platform \`${process.platform}\``);
 }
 
-async function latest(token: string): Promise<string> {
+const TOOL = 'kick';
+const REPO = 'udoprog/kick';
+
+/**
+ * A release tag split into the name it is prefixed with and its version.
+ *
+ * Mirrors how kick parses wobbly versions: `kick-0.1.14` is version `0.1.14`
+ * named `kick`, `kick-module-v0.1.1` is version `v0.1.1` named `kick-module`,
+ * while `0.1.14`, `v0.1.14` and `2026-05-04` have no name.
+ */
+interface Tag {
+    name: string | null;
+    version: string;
+}
+
+const NAME = /^[A-Za-z][A-Za-z0-9_]*(?:-[A-Za-z][A-Za-z0-9_]*)*$/;
+const VERSION = /^(?:v)?(?:\d+\.\d+|\d+-\d+-\d+)/;
+
+function parseTag(tag: string): Tag {
+    for (let i = tag.indexOf('-'); i !== -1; i = tag.indexOf('-', i + 1)) {
+        const name = tag.slice(0, i);
+        const version = tag.slice(i + 1);
+
+        if (NAME.test(name) && VERSION.test(version)) {
+            return {name, version};
+        }
+    }
+
+    return {name: null, version: tag};
+}
+
+/** If the tag is one of this tool's releases, as opposed to another crate's. */
+function isOwnTag(tag: string): boolean {
+    const {name} = parseTag(tag);
+    return name === null || name === TOOL;
+}
+
+interface Release {
+    tag_name?: string;
+    draft?: boolean;
+    prerelease?: boolean;
+}
+
+function headers(token: string): Record<string, string> {
     const headers: Record<string, string> = {
         'Accept': 'application/vnd.github+json',
-        'User-Agent': 'kick-action',
+        'User-Agent': `${TOOL}-action`,
     };
 
     if (token) {
         headers['Authorization'] = `Bearer ${token}`;
     }
 
-    const response = await fetch('https://api.github.com/repos/udoprog/kick/releases/latest', {headers});
+    return headers;
+}
+
+const PAGES = 10;
+
+/**
+ * Find the newest published release which is this tool's own. The repo may
+ * publish releases for other crates too (like `kick-module-0.1.1`), so
+ * `/releases/latest` can't be used.
+ */
+async function latest(token: string): Promise<string> {
+    for (let page = 1; page <= PAGES; page++) {
+        const url = `https://api.github.com/repos/${REPO}/releases?per_page=100&page=${page}`;
+        const response = await fetch(url, {headers: headers(token)});
+
+        if (!response.ok) {
+            throw new Error(`Listing ${TOOL} releases failed: ${response.status} ${response.statusText}`);
+        }
+
+        const releases = await response.json() as Release[];
+
+        for (const release of releases) {
+            if (release.draft || release.prerelease || !release.tag_name) {
+                continue;
+            }
+
+            if (isOwnTag(release.tag_name)) {
+                return release.tag_name;
+            }
+        }
+
+        if (releases.length < 100) {
+            break;
+        }
+    }
+
+    throw new Error(`${TOOL} has no published release; set \`version\` to a tag`);
+}
+
+/** Test if a release exists for the given tag. */
+async function hasRelease(tag: string, token: string): Promise<boolean> {
+    const url = `https://api.github.com/repos/${REPO}/releases/tags/${encodeURIComponent(tag)}`;
+    const response = await fetch(url, {headers: headers(token)});
 
     if (response.status === 404) {
-        throw new Error('kick has no published release; set `version` to a tag');
+        return false;
     }
 
     if (!response.ok) {
-        throw new Error(`Looking up the latest kick release failed: ${response.status} ${response.statusText}`);
+        throw new Error(`Looking up ${TOOL} release \`${tag}\` failed: ${response.status} ${response.statusText}`);
     }
 
-    const release = await response.json() as {tag_name?: string};
+    return true;
+}
 
-    if (!release.tag_name) {
-        throw new Error('Latest kick release has no tag');
+/**
+ * Resolve the `version` input to a release tag. A tag named after the tool
+ * (`kick-0.1.14`) is used as is, while a bare version (`0.1.14`) is looked up
+ * both as given and prefixed with the tool's name.
+ */
+async function resolve(input: string, token: string): Promise<string> {
+    if (input === 'latest') {
+        const tag = await latest(token);
+        core.info(`Latest release is '${tag}'`);
+        return tag;
     }
 
-    return release.tag_name;
+    const {name} = parseTag(input);
+
+    if (name !== null) {
+        if (name !== TOOL) {
+            throw new Error(`Version \`${input}\` is a release of \`${name}\`, not ${TOOL}`);
+        }
+
+        return input;
+    }
+
+    for (const tag of [input, `${TOOL}-${input}`]) {
+        if (await hasRelease(tag, token)) {
+            return tag;
+        }
+    }
+
+    throw new Error(`No ${TOOL} release found for \`${input}\` (tried \`${input}\` and \`${TOOL}-${input}\`)`);
 }
 
 async function download(tag: string): Promise<string> {
     const arch = detect_arch();
     const { platform, ext, method } = detect();
-    const name = `kick-${tag}-${arch}-${platform}.${ext}`;
-    const url = `https://github.com/udoprog/kick/releases/download/${tag}/${name}`;
+
+    // Archives are named after the version without the name of the tag, so
+    // `kick-0.1.14` publishes `kick-0.1.14-x86_64-linux.tar.gz`, as does `0.1.14`.
+    const {version} = parseTag(tag);
+    const name = `${TOOL}-${version}-${arch}-${platform}.${ext}`;
+    const url = `https://github.com/${REPO}/releases/download/${encodeURIComponent(tag)}/${name}`;
 
     core.info(`Platform: ${platform}`);
     core.info(`Extension: ${ext}`);
@@ -86,18 +200,16 @@ async function download(tag: string): Promise<string> {
 }
 
 async function innerMain() {
-    let tag = core.getInput("version");
+    const input = core.getInput("version");
 
-    if (!tag) {
-        throw new Error("Could not determine version of kick to use");
+    if (!input) {
+        throw new Error(`Could not determine version of ${TOOL} to use`);
     }
 
-    if (tag === 'latest') {
-        tag = await latest(core.getInput("token") || process.env.GITHUB_TOKEN || '');
-        core.info(`Latest release is '${tag}'`);
-    }
+    const token = core.getInput("token") || process.env.GITHUB_TOKEN || '';
+    const tag = await resolve(input, token);
 
-    core.info(`Downloading 'kick' from tag '${tag}'`);
+    core.info(`Downloading '${TOOL}' from tag '${tag}'`);
     core.addPath(await download(tag));
 }
 
